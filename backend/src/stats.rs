@@ -619,14 +619,16 @@ impl ScriptStats {
                             s.sigs_ecdsa_not_strict_der += 1;
                         }
                         match sig.length {
-                            8..=69 => s.sigs_ecdsa_length_less_70byte += 1,
+                            // rawtx-rs never hands us a signature shorter than
+                            // nine bytes, but a strange signature is still a
+                            // short one and must not take the stats down.
+                            ..=69 => s.sigs_ecdsa_length_less_70byte += 1,
                             70 => s.sigs_ecdsa_length_70byte += 1,
                             71 => s.sigs_ecdsa_length_71byte += 1,
                             72 => s.sigs_ecdsa_length_72byte += 1,
                             73 => s.sigs_ecdsa_length_73byte += 1,
                             74 => s.sigs_ecdsa_length_74byte += 1,
                             75.. => s.sigs_ecdsa_length_75byte_or_more += 1,
-                            _ => panic!("ECDSA signature with {} bytes..?", sig.length),
                         }
 
                         let is_r_low = sig.low_r();
@@ -3547,5 +3549,105 @@ mod tests {
         let stats = script_stats(&block_from_txs("739990", &[619]));
         assert_eq!(stats.pubkeys_compressed_outputs, 1);
         assert_eq!(stats.pubkeys_compressed_inputs, 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // InputStats and ScriptStats: the signatures in an input
+    //
+    // The signatures here are made up: they are DER encoded and parse, but they
+    // don't sign anything. That is enough for the stats, which only look at the
+    // shape of a signature, and it is the only way to get at the odd lengths,
+    // encodings and sighash flags that the fixture blocks don't contain.
+    // ---------------------------------------------------------------------
+
+    /// A single data push of up to 75 bytes.
+    fn push(data: &[u8]) -> Vec<u8> {
+        let mut v = vec![data.len() as u8];
+        v.extend(data);
+        v
+    }
+
+    /// A DER encoded ECDSA signature with the sighash flag appended:
+    /// `0x30 <length> 0x02 <length of r> <r> 0x02 <length of s> <s> <sighash>`.
+    fn der_signature(r: &[u8], s: &[u8], sighash: u8) -> Vec<u8> {
+        let mut v = vec![0x30, (4 + r.len() + s.len()) as u8, 0x02, r.len() as u8];
+        v.extend(r);
+        v.extend([0x02, s.len() as u8]);
+        v.extend(s);
+        v.push(sighash);
+        v
+    }
+
+    /// A positive, minimally encoded DER integer of `length` byte.
+    fn der_integer(length: usize) -> Vec<u8> {
+        let mut v = vec![0x11];
+        v.extend(vec![0x22; length - 1]);
+        v
+    }
+
+    /// A signature of `length` byte. Up to 73 byte it is strictly DER encoded;
+    /// anything longer is padded with the leading zero bytes that only the lax
+    /// DER parser accepts.
+    fn signature_of_length(length: usize) -> Vec<u8> {
+        let (r, s) = if length <= 73 {
+            let r_length = (length - 7) / 2;
+            (der_integer(r_length), der_integer(length - 7 - r_length))
+        } else {
+            let mut r = vec![0x00];
+            r.extend(der_integer(32));
+            let mut s = vec![0x00; length - 7 - r.len() - 32];
+            s.extend(der_integer(32));
+            (r, s)
+        };
+        let signature = der_signature(&r, &s, 0x01);
+        assert_eq!(signature.len(), length);
+        signature
+    }
+
+    /// A P2PK script_sig: `<signature>`.
+    fn p2pk_script_sig(signature: &[u8]) -> ScriptBuf {
+        ScriptBuf::from_bytes(push(signature))
+    }
+
+    /// A block with one transaction per script_sig, each spending a single
+    /// output of type `prevout_type` with that script_sig and without a
+    /// witness.
+    fn block_with_script_sigs(prevout_type: ScriptPubkeyType, script_sigs: &[ScriptBuf]) -> Block {
+        let mut txdata = vec![simple_coinbase(1)];
+        for (index, script_sig) in script_sigs.iter().enumerate() {
+            let mut tx = spending_tx(
+                2,
+                0,
+                &[(OutPoint::new(fake_txid(index as u8 + 1), 0), Sequence::MAX)],
+                &[(1_000, p2wpkh_script(1))],
+            );
+            tx.input[0].script_sig = script_sig.clone();
+            txdata.push(rest_tx(
+                &tx,
+                Some(Amount::from_sat(100)),
+                vec![Some(prevout(TEST_HEIGHT - 10, 1_100, prevout_type))],
+            ));
+        }
+        synthetic_block(TEST_HEIGHT, txdata)
+    }
+
+    #[test]
+    fn signature_lengths_outside_the_usual_range_are_counted() {
+        // 69 byte: r and s of 31 byte each. 74 and 75 byte: r and s of 32 byte
+        // with zero bytes in front, one before r and two or three before s.
+        let block = block_with_script_sigs(
+            ScriptPubkeyType::Pubkey,
+            &[
+                p2pk_script_sig(&signature_of_length(69)),
+                p2pk_script_sig(&signature_of_length(74)),
+                p2pk_script_sig(&signature_of_length(75)),
+            ],
+        );
+        let stats = script_stats(&block);
+        assert_eq!(stats.sigs_ecdsa, 3);
+        assert_eq!(stats.sigs_ecdsa_length_less_70byte, 1);
+        assert_eq!(stats.sigs_ecdsa_length_74byte, 1);
+        assert_eq!(stats.sigs_ecdsa_length_75byte_or_more, 1);
+        assert_eq!(stats.sigs_ecdsa_length_70byte, 0);
     }
 }
