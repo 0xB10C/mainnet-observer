@@ -14,8 +14,15 @@ const METRIC_TABLES: [&str; 6] = [
     "output_stats",
     "feerate_stats",
 ];
-const COLUMN_NAMES_THAT_ARENT_METRICS: [&str; 7] = [
-    "height", "date", "version", "nonce", "bits", "pool_id", "hash",
+const COLUMN_NAMES_THAT_ARENT_METRICS: [&str; 8] = [
+    "height",
+    "date",
+    "version",
+    "nonce",
+    "bits",
+    "pool_id",
+    "hash",
+    "stats_version",
 ];
 
 // An array with pool IDs based on https://github.com/bitcoin-data/mining-pools/blob/generated/pool-list.json
@@ -627,7 +634,7 @@ mod tests {
     use serde::Deserialize;
     use std::fs::File;
     use std::io::BufReader;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// The height of the block in `testdata/361582.json`.
     const FIXTURE_HEIGHT: i64 = 361_582;
@@ -653,6 +660,10 @@ mod tests {
         fn read(&self, name: &str) -> String {
             std::fs::read_to_string(self.0.join(name))
                 .unwrap_or_else(|e| panic!("could not read {}: {}", name, e))
+        }
+
+        fn exists(&self, name: &str) -> bool {
+            Path::new(&self.0).join(name).exists()
         }
     }
 
@@ -784,7 +795,14 @@ mod tests {
         // Every column of the six stats tables is a metric with an avg and a
         // sum file, except for these.
         let not_metrics = [
-            "height", "date", "version", "nonce", "bits", "pool_id", "hash",
+            "height",
+            "date",
+            "version",
+            "nonce",
+            "bits",
+            "pool_id",
+            "hash",
+            "stats_version",
         ];
         let mut conn = conn.lock().unwrap();
         for table in [
@@ -867,6 +885,21 @@ mod tests {
             dir.read("block_count_sum.csv"),
             "block_count_sum\n3\n2\n1\n"
         );
+    }
+
+    #[test]
+    fn no_metric_files_are_written_for_the_stats_version() {
+        let dir = TempDir::new();
+        write_csv_files(dir.path(), filled_db()).unwrap();
+
+        // The stats version says how old the stats of a block are. It is
+        // bookkeeping, not something worth charting.
+        assert!(!dir.exists("stats_version_avg.csv"));
+        assert!(!dir.exists("stats_version_sum.csv"));
+        // The other non metric columns are already left out.
+        for name in ["height_avg.csv", "nonce_sum.csv", "pool_id_avg.csv"] {
+            assert!(!dir.exists(name), "{} should not be written", name);
+        }
     }
 
     #[test]
