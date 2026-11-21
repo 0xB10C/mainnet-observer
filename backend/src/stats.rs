@@ -37,6 +37,8 @@ pub const STATS_VERSION: i32 = 9;
 
 #[derive(Debug)]
 pub enum StatsError {
+    /// The block has no transactions, not even a coinbase.
+    NoTransactions,
     TxInfo(rawtx_rs::tx::TxInfoError),
     BitcoinEncode(bitcoin::consensus::encode::Error),
     ParseInt(ParseIntError),
@@ -46,6 +48,7 @@ pub enum StatsError {
 impl fmt::Display for StatsError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            StatsError::NoTransactions => write!(f, "Block without transactions"),
             StatsError::TxInfo(e) => write!(f, "Bitcoin Script Error: {:?}", e),
             StatsError::BitcoinEncode(e) => write!(f, "Bitcoin Encode Error: {:?}", e),
             StatsError::ParseInt(e) => write!(f, "Parse Int Error: {:?}", e),
@@ -57,6 +60,7 @@ impl fmt::Display for StatsError {
 impl error::Error for StatsError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match *self {
+            StatsError::NoTransactions => None,
             StatsError::TxInfo(ref e) => Some(e),
             StatsError::BitcoinEncode(ref e) => Some(e),
             StatsError::ParseInt(ref e) => Some(e),
@@ -101,6 +105,11 @@ pub struct Stats {
 
 impl Stats {
     pub fn from_block(block: Block) -> Result<Stats, StatsError> {
+        // Every block has a coinbase transaction, and the stats below rely on
+        // it being there.
+        if block.txdata.is_empty() {
+            return Err(StatsError::NoTransactions);
+        }
         let timestamp =
             DateTime::from_timestamp(block.time as i64, 0).expect("invalid block header timestamp");
         let date = timestamp.format("%Y-%m-%d").to_string();
@@ -3391,5 +3400,16 @@ mod tests {
         assert_eq!(stats.feerate_min, 1.0);
         assert_eq!(stats.feerate_max, 3.0);
         assert_eq!(stats.feerate_avg, 2.0);
+    }
+
+    #[test]
+    fn a_block_without_transactions_is_an_error() {
+        // Every block has a coinbase transaction, but a block that somehow
+        // arrives without one must not panic while its stats are generated.
+        let block = synthetic_block(TEST_HEIGHT, vec![]);
+        match Stats::from_block(block) {
+            Err(crate::stats::StatsError::NoTransactions) => (),
+            other => panic!("expected an error, got {:?}", other.map(|_| ())),
+        }
     }
 }
