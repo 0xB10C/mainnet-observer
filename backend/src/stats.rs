@@ -16,7 +16,7 @@ use std::{collections::HashSet, error, fmt, num::ParseIntError};
 
 use crate::rest::{Block, ScriptPubkeyType};
 
-const UNKNOWN_POOL_ID: i32 = 0;
+pub(crate) const UNKNOWN_POOL_ID: i32 = 0;
 const P2A_DUST_THRESHOLD: u64 = 240;
 
 // The version we want the stats in the database to be and, at
