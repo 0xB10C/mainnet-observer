@@ -1,4 +1,4 @@
-use crate::{db, db::TableInfo, MainError};
+use crate::{db, db::TableInfo, stats::UNKNOWN_POOL_ID, MainError};
 use bitcoin::Network;
 use diesel::SqliteConnection;
 use log::info;
@@ -132,6 +132,20 @@ pub fn coinbase_subsidy_and_fees_csv(
     Ok(())
 }
 
+// The column header of a top pool that is not in the pool list. Blocks whose
+// pool could not be identified are stored with UNKNOWN_POOL_ID and are named
+// Unknown like in the other CSV files. Any other id is missing from the pool
+// list, for example because a pool was removed from it, and gets its id
+// appended so that two such pools, or one of them and Unknown, don't share a
+// column header: the frontend keys the columns by their header.
+fn unidentified_pool_name(pool_id: i32) -> String {
+    if pool_id == UNKNOWN_POOL_ID {
+        "Unknown".to_string()
+    } else {
+        format!("Unknown ({})", pool_id)
+    }
+}
+
 // Generates a top5_miningpools.csv file with the current top5 pools and their blocks
 // per day along with the total daily blocks.
 pub fn top5_miningpools_csv(
@@ -148,15 +162,18 @@ pub fn top5_miningpools_csv(
 
     let top_pools = db::current_top_mining_pools(&mut conn)?;
     let mut pool_ids: [Vec<i32>; 5] = [vec![-1], vec![-1], vec![-1], vec![-1], vec![-1]];
-    let mut pool_names: [&str; 5] = ["", "", "", "", ""];
+    let mut pool_names: [String; 5] = Default::default();
     for (i, top_pool) in top_pools.iter().enumerate() {
         if i >= pool_ids.len() {
             break;
         }
         pool_ids[i] = vec![top_pool.pool_id];
+        // The columns of the remaining array entries keep their empty name,
+        // as they have no pool at all.
+        pool_names[i] = unidentified_pool_name(top_pool.pool_id);
         for pool in pool_data.iter().rev() {
             if top_pool.pool_id == pool.id as i32 {
-                pool_names[i] = &pool.name;
+                pool_names[i] = pool.name.clone();
                 break;
             }
         }
@@ -218,7 +235,8 @@ pub fn antpool_and_friends_csv(
         vec![-1],
         vec![-1],
     ];
-    let mut pool_names: [&str; 5] = ["AntPool & friends", "", "", "", ""];
+    let mut pool_names: [String; 5] = Default::default();
+    pool_names[0] = "AntPool & friends".to_string();
     let mut pools_added = 1;
 
     for top_pool in top_pools.iter() {
@@ -231,9 +249,10 @@ pub fn antpool_and_friends_csv(
             continue;
         } else {
             pool_ids[pools_added] = vec![top_pool.pool_id];
+            pool_names[pools_added] = unidentified_pool_name(top_pool.pool_id);
             for pool in pool_data.iter().rev() {
                 if top_pool.pool_id == pool.id as i32 {
-                    pool_names[pools_added] = &pool.name;
+                    pool_names[pools_added] = pool.name.clone();
                     break;
                 }
             }
@@ -964,6 +983,81 @@ mod tests {
         );
         assert_eq!(header[2], pool_name(88));
         assert_eq!(*header.last().unwrap(), "total");
+    }
+
+    #[test]
+    fn top_pool_csv_headers_name_an_unknown_pool_unknown_with_its_id() {
+        let dir = TempDir::new();
+        write_csv_files(dir.path(), filled_db()).unwrap();
+
+        // Pool 9999 is not in the pool list. Every other csv file calls such
+        // a pool "Unknown" instead of leaving the name empty, and an empty
+        // name showed up as an unnamed series in the chart.
+        let rows = rows_of(&dir.read("top5pools.csv"));
+        let header: Vec<&str> = rows[0].split(',').collect();
+        assert_eq!(header[3], "Unknown (9999)");
+
+        let rows = rows_of(&dir.read("miningpools-antpool-and-friends.csv"));
+        let header: Vec<&str> = rows[0].split(',').collect();
+        assert_eq!(header[3], "Unknown (9999)");
+    }
+
+    #[test]
+    fn two_unidentified_top_pools_get_different_headers() {
+        let mut conn = db::open_db_and_run_migrations(":memory:").unwrap();
+        insert_rows(
+            &mut conn,
+            &[
+                stats_row(800_000, "2024-01-01", 9999),
+                stats_row(800_001, "2024-01-01", 9999),
+                stats_row(800_002, "2024-01-02", 9998),
+            ],
+        );
+        let dir = TempDir::new();
+        write_csv_files(dir.path(), Arc::new(Mutex::new(conn))).unwrap();
+
+        // The frontend keys the columns by their header, so two unidentified
+        // pools with the same header would collapse into one series.
+        let rows = rows_of(&dir.read("top5pools.csv"));
+        let header: Vec<&str> = rows[0].split(',').collect();
+        assert_eq!(header[1], "Unknown (9999)");
+        assert_eq!(header[2], "Unknown (9998)");
+    }
+
+    #[test]
+    fn blocks_without_an_identified_pool_are_headed_unknown() {
+        // Blocks whose pool could not be identified are stored with pool id
+        // 0. They are the unidentified top pool that real data has.
+        let mut conn = db::open_db_and_run_migrations(":memory:").unwrap();
+        insert_rows(
+            &mut conn,
+            &[
+                stats_row(800_000, "2024-01-01", 88),
+                stats_row(800_001, "2024-01-01", 88),
+                stats_row(800_002, "2024-01-01", 88),
+                stats_row(800_003, "2024-01-02", 0),
+                stats_row(800_004, "2024-01-02", 0),
+                stats_row(800_005, "2024-01-03", 9999),
+            ],
+        );
+        let dir = TempDir::new();
+        write_csv_files(dir.path(), Arc::new(Mutex::new(conn))).unwrap();
+
+        // Named like in the other csv files, and still different from a
+        // pool id that is missing from the pool list.
+        let rows = rows_of(&dir.read("top5pools.csv"));
+        let header: Vec<&str> = rows[0].split(',').collect();
+        assert_eq!(header[1], pool_name(88));
+        assert_eq!(header[2], "Unknown");
+        assert_eq!(header[3], "Unknown (9999)");
+        assert_eq!(rows[2], "2024-01-02,0,2,0,0,0,2");
+
+        let rows = rows_of(&dir.read("miningpools-antpool-and-friends.csv"));
+        let header: Vec<&str> = rows[0].split(',').collect();
+        assert_eq!(header[1], "AntPool & friends");
+        assert_eq!(header[2], pool_name(88));
+        assert_eq!(header[3], "Unknown");
+        assert_eq!(header[4], "Unknown (9999)");
     }
 
     #[test]
