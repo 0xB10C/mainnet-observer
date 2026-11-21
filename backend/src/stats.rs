@@ -32,7 +32,7 @@ const P2A_DUST_THRESHOLD: u64 = 240;
 // version 6: add inscription stats
 // version 7: add block hash
 // version 8: add sigops
-// version 9: count a locktime equal to the block height as too high
+// version 9: fix the too-high locktime and the anchor spend input counters
 pub const STATS_VERSION: i32 = 9;
 
 #[derive(Debug)]
@@ -739,7 +739,7 @@ impl InputStats {
         };
 
         for (tx, (tx_info, btc_tx)) in block.txdata.iter().zip(tx_infos.iter().zip(txns.iter())) {
-            for input in tx_info.input_infos.iter() {
+            for (tx_input, input) in tx.input.iter().zip(tx_info.input_infos.iter()) {
                 if input.is_spending_legacy() {
                     s.inputs_spending_legacy += 1;
                 }
@@ -766,7 +766,17 @@ impl InputStats {
                     }
                 }
 
+                // The output being spent decides whether an input is an anchor
+                // spend; the input alone can't tell. An anchor spend is counted
+                // in inputs_p2a below and in no other type: it is usually empty
+                // and would look unknown here, and one carrying a witness
+                // (non-standard, but valid) would look like the type its
+                // witness resembles.
+                let spends_anchor = tx_input.prevout.as_ref().is_some_and(|prevout| {
+                    matches!(prevout.script_pub_key.type_, ScriptPubkeyType::Anchor)
+                });
                 match input.in_type {
+                    _ if spends_anchor => (),
                     InputType::P2pk | InputType::P2pkLaxDer => s.inputs_p2pk += 1,
                     InputType::P2pkh | InputType::P2pkhLaxDer => s.inputs_p2pkh += 1,
                     InputType::P2shP2wpkh => s.inputs_nested_p2wpkh += 1,
@@ -798,7 +808,6 @@ impl InputStats {
 
                 if matches!(prevout.script_pub_key.type_, ScriptPubkeyType::Anchor) {
                     s.inputs_p2a += 1;
-                    s.inputs_unknown -= 1;
 
                     if prevout.value < bitcoin::Amount::from_sat(P2A_DUST_THRESHOLD) {
                         s.inputs_p2a_dust += 1;
@@ -3078,5 +3087,55 @@ mod tests {
         assert_eq!(stats.outputs_p2a, 3);
         assert_eq!(stats.outputs_p2a_dust, 1);
         assert_eq!(stats.outputs_p2a_amount, 720);
+    }
+
+    #[test]
+    fn an_anchor_spend_with_a_witness_is_only_counted_as_an_anchor_spend() {
+        // Anchor outputs are spendable by anyone and only relayed with an empty
+        // witness, but a miner can mine a spend that carries one. Its 64 byte
+        // witness looks like a taproot key path spend, but the output it spends
+        // makes it an anchor spend, and it is counted as that and nothing else.
+        let mut tx = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(1), 0), Sequence::MAX)],
+            &[(1_000, p2wpkh_script(1))],
+        );
+        tx.input[0].witness = Witness::from_slice(&[[0u8; 64]]);
+        let block = synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                simple_coinbase(1),
+                rest_tx(
+                    &tx,
+                    Some(Amount::from_sat(100)),
+                    vec![Some(prevout(
+                        TEST_HEIGHT - 1,
+                        240,
+                        ScriptPubkeyType::Anchor,
+                    ))],
+                ),
+            ],
+        );
+        let stats = input_stats(&block);
+        assert_eq!(stats.inputs_p2a, 1);
+        assert_eq!(stats.inputs_p2tr_keypath, 0);
+        assert_eq!(stats.inputs_unknown, 0);
+        // every input, the coinbase one included, is in exactly one type
+        let counted_by_type = stats.inputs_p2pk
+            + stats.inputs_p2pkh
+            + stats.inputs_nested_p2wpkh
+            + stats.inputs_p2wpkh
+            + stats.inputs_p2ms
+            + stats.inputs_p2sh
+            + stats.inputs_nested_p2wsh
+            + stats.inputs_p2wsh
+            + stats.inputs_coinbase
+            + stats.inputs_witness_coinbase
+            + stats.inputs_p2tr_keypath
+            + stats.inputs_p2tr_scriptpath
+            + stats.inputs_p2a
+            + stats.inputs_unknown;
+        assert_eq!(counted_by_type, 2);
     }
 }
