@@ -31,6 +31,21 @@ set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")/.."
 
+# cargo-mutants builds every mutant in its own copy of the source tree under
+# $TMPDIR, a few gigabytes per build job. The nix shell points $TMPDIR at a
+# nix-shell-* directory under /tmp, and where /tmp is a small tmpfs a run
+# fills it up long before it is done. In that case, and when $TMPDIR is not
+# set at all, build under the user's cache directory instead. Any other
+# $TMPDIR is left alone, including the nix-shell-* directory the nix shell
+# creates under a $TMPDIR the caller set before entering it.
+case "${TMPDIR:-}" in
+"" | /tmp/nix-shell-*)
+    TMPDIR="${XDG_CACHE_HOME:-$HOME/.cache}/mainnet-observer-mutants"
+    mkdir -p "$TMPDIR"
+    export TMPDIR
+    ;;
+esac
+
 # Default to -j 2 so a run doesn't swamp a shared machine. Raise it on an
 # idle box. Only applied when the caller didn't pass -j / --jobs themselves.
 jobs_args=(-j 2)
