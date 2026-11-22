@@ -12,7 +12,7 @@ use mainnet_observer_backend::REORG_SAFETY_MARGIN;
 use mainnet_observer_backend::{collect_statistics, db, write_csv_files, MainError};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Some of the files `write_csv_files` writes, at least one of every kind.
 const EXPECTED_CSV_FILES: &[&str] = &[
@@ -149,8 +149,10 @@ fn retries_a_block_that_fails_to_fetch_a_few_times() {
         .start();
     let conn = common::memory_db();
 
+    let started = Instant::now();
     collect_statistics(mock.host(), mock.port(), Arc::clone(&conn), 1, Some(361582))
         .expect("the sync should survive a transient failure");
+    let elapsed = started.elapsed();
 
     {
         let mut conn = conn.lock().unwrap();
@@ -159,6 +161,13 @@ fn retries_a_block_that_fails_to_fetch_a_few_times() {
     // Two failed attempts plus the one that worked.
     assert_eq!(mock.requests(Endpoint::Block), 3);
     assert_eq!(mock.requests(Endpoint::BlockHash), 3);
+    // The waits double: 500 ms before the second attempt, 1000 ms before the
+    // third one. Hammering a node that just failed is what we want to avoid.
+    assert!(
+        elapsed >= Duration::from_millis(1400),
+        "the two retries waited only {:?}",
+        elapsed
+    );
 }
 
 /// Every block fails, but one of the two threads starts a second later than
