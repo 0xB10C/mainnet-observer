@@ -3949,6 +3949,17 @@ mod tests {
     }
 
     #[test]
+    fn an_uncompressed_public_key_in_an_output_is_counted() {
+        let stats = script_stats(&block_with_outputs(1_000, &[p2pk_script(false)]));
+        // one in the coinbase and one in the transaction after it
+        assert_eq!(stats.pubkeys, 2);
+        assert_eq!(stats.pubkeys_uncompressed, 2);
+        assert_eq!(stats.pubkeys_uncompressed_outputs, 2);
+        assert_eq!(stats.pubkeys_compressed_outputs, 0);
+        assert_eq!(stats.pubkeys_uncompressed_inputs, 0);
+    }
+
+    #[test]
     fn a_signature_with_an_undefined_sighash_flag_is_counted_without_a_flag() {
         // 0x00 and 0x04 are no sighash flag, but signatures with them exist
         let block = block_with_script_sigs(
