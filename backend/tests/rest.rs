@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 // --- serde_hex -------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Hex {
     #[serde(with = "mainnet_observer_backend::rest::serde_hex")]
     value: Vec<u8>,
@@ -68,6 +68,49 @@ fn serde_hex_opt_handles_a_missing_value() {
     );
 }
 
+/// The error of a value that isn't a hex string has to say what was expected,
+/// otherwise a changed block JSON is a riddle to debug.
+#[test]
+fn serde_hex_errors_say_that_a_hex_string_was_expected() {
+    let error = serde_json::from_str::<Hex>(r#"{"value":1234}"#).expect_err("not a string");
+    assert!(
+        error.to_string().contains("expected a hex string"),
+        "unhelpful error: {}",
+        error
+    );
+
+    // Something that is neither a string nor null nor missing. serde_json
+    // never hands the optional visitor anything but those three, so this
+    // takes a deserializer of a value of its own.
+    let error = mainnet_observer_backend::rest::serde_hex::opt::deserialize::<_, Vec<u8>>(
+        serde::de::value::BoolDeserializer::<serde::de::value::Error>::new(true),
+    )
+    .expect_err("a bool is not an optional hex string");
+    assert!(
+        error
+            .to_string()
+            .contains("expected an optional hex string"),
+        "unhelpful error: {}",
+        error
+    );
+}
+
+/// A value that serde buffers first, as it does for a flattened struct, comes
+/// back as a unit rather than as `None` when it was `null`. It must end up as
+/// `None` all the same.
+#[test]
+fn serde_hex_opt_reads_a_unit_as_no_value() {
+    #[derive(Deserialize)]
+    struct Flattened {
+        #[serde(flatten)]
+        inner: OptHex,
+    }
+
+    let flattened: Flattened =
+        serde_json::from_str(r#"{"value":null}"#).expect("a buffered null is an absent value");
+    assert_eq!(flattened.inner.value, None);
+}
+
 // --- ScriptPubkeyType ------------------------------------------------------
 
 fn script_type(name: &str) -> ScriptPubkeyType {
@@ -118,6 +161,17 @@ fn script_pubkey_type_falls_back_to_unknown() {
     assert_eq!(
         block.txdata[0].output[0].script_pub_key.type_,
         ScriptPubkeyType::Unknown
+    );
+}
+
+#[test]
+fn script_pubkey_type_error_says_what_was_expected() {
+    let error =
+        serde_json::from_str::<ScriptPubkeyType>("123").expect_err("a number is not a script type");
+    assert!(
+        error.to_string().contains("expected a scriptPubKey type"),
+        "unhelpful error: {}",
+        error
     );
 }
 
