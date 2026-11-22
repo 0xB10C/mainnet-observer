@@ -23,6 +23,16 @@ exclude_re = [
     "src/lib\\.rs:369:\\d+: replace >= with < in collect_statistics",
     # `written` only ever appears in the progress log line.
     "src/lib\\.rs:371:\\d+: replace \\+= with \\*= in collect_statistics",
+    # The `break` out of the input loop is an early exit only: both flags are
+    # already final there, so continuing cannot change either counter. The
+    # extra `take()` calls it would run only remove outpoints this transaction
+    # spends itself, which no other transaction in the block can spend.
+    "src/stats\\.rs:495:\\d+: replace \\|\\| with && in TxStats::from_block",
+    # Third arm of the low/high r/s else-if chain: the earlier arms leave only
+    # one combination that reaches it, and there `&&` and `||` agree.
+    "src/stats\\.rs:667:\\d+: replace && with \\|\\| in ScriptStats::from_block",
+    # Fourth arm of that same chain, for the same reason.
+    "src/stats\\.rs:669:\\d+: replace && with \\|\\| in ScriptStats::from_block",
 ]
 
 # Run the unit tests and the fast integration tests. tests/minimal.rs is left
