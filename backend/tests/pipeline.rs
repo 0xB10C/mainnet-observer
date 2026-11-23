@@ -448,6 +448,46 @@ fn stops_fetching_once_the_stats_of_a_block_failed() {
     );
 }
 
+/// A panic in the stats code has to end the run with an error. Without a
+/// safety net it aborts the whole process: rayon has no panic handler
+/// installed, so a panic on one of its workers is fatal.
+#[test]
+fn reports_a_block_whose_stats_panic_instead_of_aborting() {
+    common::init_logger();
+    let mock = MockCore::builder()
+        .blocks(tip_for_last_fetched_height(739990))
+        // The coinbase lists no outputs in the JSON, but its raw hex still has
+        // them, among them the OP_RETURN of the witness commitment. Bitcoin
+        // Core never serves such a block. The stats code looks the OP_RETURN
+        // up in the JSON outputs by its index and panics.
+        .raw_block_at(
+            739990,
+            block_with_outputs_missing_from_the_json("739990", 0),
+        )
+        .start();
+    let conn = common::memory_db();
+
+    let result = collect_statistics(mock.host(), mock.port(), Arc::clone(&conn), 1, Some(739990));
+
+    match result {
+        Err(MainError::Stats(e)) => assert!(
+            e.to_string().contains("index out of bounds"),
+            "the error should carry the panic message, got: {}",
+            e
+        ),
+        other => panic!("expected a stats error, got {:?}", other),
+    }
+}
+
+/// Takes a block fixture and removes the outputs of one transaction from the
+/// JSON. The raw hex of the transaction keeps them.
+fn block_with_outputs_missing_from_the_json(fixture: &str, tx_index: usize) -> String {
+    let mut block: serde_json::Value =
+        serde_json::from_str(&common::fixture(fixture)).expect("fixture json");
+    block["tx"][tx_index]["vout"] = serde_json::Value::Array(Vec::new());
+    serde_json::to_string(&block).expect("serialize block json")
+}
+
 /// Takes a block fixture and replaces the raw hex of its first transaction
 /// with something that isn't a transaction.
 fn block_with_undecodable_transaction(fixture: &str) -> String {
