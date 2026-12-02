@@ -3793,6 +3793,11 @@ mod tests {
         v
     }
 
+    /// A strictly DER encoded signature of 71 byte with the given sighash flag.
+    fn signature(sighash: u8) -> Vec<u8> {
+        der_signature(&der_integer(32), &der_integer(32), sighash)
+    }
+
     /// A signature of `length` byte. Up to 73 byte it is strictly DER encoded;
     /// anything longer is padded with the leading zero bytes that only the lax
     /// DER parser accepts.
@@ -3812,9 +3817,24 @@ mod tests {
         signature
     }
 
+    /// A signature that is not strictly DER encoded under BIP 66: its R value
+    /// is negative.
+    fn not_strictly_der_encoded_signature() -> Vec<u8> {
+        let mut r = vec![0x80];
+        r.extend(vec![0x22; 31]);
+        der_signature(&r, &der_integer(32), 0x01)
+    }
+
     /// A P2PK script_sig: `<signature>`.
     fn p2pk_script_sig(signature: &[u8]) -> ScriptBuf {
         ScriptBuf::from_bytes(push(signature))
+    }
+
+    /// A bare multisig script_sig: `OP_0 <signature>`.
+    fn p2ms_script_sig(signature: &[u8]) -> ScriptBuf {
+        let mut v = vec![0x00];
+        v.extend(push(signature));
+        ScriptBuf::from_bytes(v)
     }
 
     /// A block with one transaction per script_sig, each spending a single
@@ -3840,6 +3860,43 @@ mod tests {
     }
 
     #[test]
+    fn pay_to_public_key_inputs_are_counted() {
+        let block = block_with_script_sigs(
+            ScriptPubkeyType::Pubkey,
+            &[p2pk_script_sig(&signature(0x01))],
+        );
+        let stats = input_stats(&block);
+        assert_eq!(stats.inputs_p2pk, 1);
+        assert_eq!(stats.inputs_spending_legacy, 1);
+        assert_eq!(stats.inputs_p2sh, 0);
+    }
+
+    #[test]
+    fn bare_multisig_inputs_are_counted() {
+        let block = block_with_script_sigs(
+            ScriptPubkeyType::MultiSig,
+            &[p2ms_script_sig(&signature(0x01))],
+        );
+        let stats = input_stats(&block);
+        assert_eq!(stats.inputs_p2ms, 1);
+        assert_eq!(stats.inputs_spending_multisig, 1);
+        assert_eq!(stats.inputs_spending_p2ms_multisig, 1);
+        assert_eq!(stats.inputs_spending_p2sh_multisig, 0);
+    }
+
+    #[test]
+    fn a_signature_that_is_not_strictly_der_encoded_is_counted() {
+        let block = block_with_script_sigs(
+            ScriptPubkeyType::Pubkey,
+            &[p2pk_script_sig(&not_strictly_der_encoded_signature())],
+        );
+        let stats = script_stats(&block);
+        assert_eq!(stats.sigs_ecdsa, 1);
+        assert_eq!(stats.sigs_ecdsa_not_strict_der, 1);
+        assert_eq!(stats.sigs_ecdsa_strict_der, 0);
+    }
+
+    #[test]
     fn signature_lengths_outside_the_usual_range_are_counted() {
         // 69 byte: r and s of 31 byte each. 74 and 75 byte: r and s of 32 byte
         // with zero bytes in front, one before r and two or three before s.
@@ -3857,6 +3914,53 @@ mod tests {
         assert_eq!(stats.sigs_ecdsa_length_74byte, 1);
         assert_eq!(stats.sigs_ecdsa_length_75byte_or_more, 1);
         assert_eq!(stats.sigs_ecdsa_length_70byte, 0);
+        // Signatures this long only parse with the lax DER parser, and their
+        // inputs are still counted as pay to public key spends.
+        assert_eq!(input_stats(&block).inputs_p2pk, 3);
+    }
+
+    #[test]
+    fn signatures_are_counted_for_each_of_the_six_sighash_flags() {
+        let block = block_with_script_sigs(
+            ScriptPubkeyType::Pubkey,
+            &[
+                p2pk_script_sig(&signature(0x01)),
+                p2pk_script_sig(&signature(0x02)),
+                p2pk_script_sig(&signature(0x03)),
+                p2pk_script_sig(&signature(0x81)),
+                p2pk_script_sig(&signature(0x82)),
+                p2pk_script_sig(&signature(0x83)),
+            ],
+        );
+        let stats = script_stats(&block);
+        assert_eq!(stats.sigs_sighashes, 6);
+        assert_eq!(stats.sigs_sighash_all, 1);
+        assert_eq!(stats.sigs_sighash_none, 1);
+        assert_eq!(stats.sigs_sighash_single, 1);
+        assert_eq!(stats.sigs_sighash_all_acp, 1);
+        assert_eq!(stats.sigs_sighash_none_acp, 1);
+        assert_eq!(stats.sigs_sighash_single_acp, 1);
+    }
+
+    #[test]
+    fn a_signature_with_an_undefined_sighash_flag_is_counted_without_a_flag() {
+        // 0x00 and 0x04 are no sighash flag, but signatures with them exist
+        let block = block_with_script_sigs(
+            ScriptPubkeyType::Pubkey,
+            &[
+                p2pk_script_sig(&signature(0x00)),
+                p2pk_script_sig(&signature(0x04)),
+            ],
+        );
+        let stats = script_stats(&block);
+        assert_eq!(stats.sigs_ecdsa, 2);
+        assert_eq!(stats.sigs_sighashes, 2);
+        assert_eq!(stats.sigs_sighash_all, 0);
+        assert_eq!(stats.sigs_sighash_none, 0);
+        assert_eq!(stats.sigs_sighash_single, 0);
+        assert_eq!(stats.sigs_sighash_all_acp, 0);
+        assert_eq!(stats.sigs_sighash_none_acp, 0);
+        assert_eq!(stats.sigs_sighash_single_acp, 0);
     }
 
     // ---------------------------------------------------------------------
