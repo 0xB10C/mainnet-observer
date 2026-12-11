@@ -880,9 +880,24 @@ mod tests {
             nanos
         ));
         let path = path.to_string_lossy().to_string();
+
+        // Removes the database files also when an assertion fails. Declared
+        // before the connection, so the connection is closed first.
+        struct RemoveDb(String);
+        impl Drop for RemoveDb {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = fs::remove_file(format!("{}{}", self.0, suffix));
+                }
+            }
+        }
+        let _cleanup = RemoveDb(path.clone());
         let mut conn = open_db_and_run_migrations(&path).expect("the database should open");
 
-        // What a fresh database comes with.
+        // Start from synchronous = full explicitly, so the test does not
+        // depend on the default the system SQLite was built with.
+        conn.batch_execute("pragma synchronous = full;").unwrap();
+
         assert_eq!(journal_mode(&mut conn), "delete");
         assert_eq!(synchronous(&mut conn), 2, "synchronous = full");
         assert_eq!(temp_store(&mut conn), 0, "temp_store = default");
@@ -894,10 +909,5 @@ mod tests {
         // Left alone on purpose: a memory temp store makes the csv queries
         // slower and does nothing for the inserts.
         assert_eq!(temp_store(&mut conn), 0, "temp_store = default");
-
-        drop(conn);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(format!("{}{}", path, suffix));
-        }
     }
 }
