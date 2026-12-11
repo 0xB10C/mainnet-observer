@@ -638,13 +638,18 @@ pub fn insert_stats(
     conn: &mut SqliteConnection,
     stats: &[Stats],
 ) -> Result<(), diesel::result::Error> {
-    insert_block_stats(conn, &stats.iter().map(|s| s.block.clone()).collect())?;
-    insert_tx_stats(conn, &stats.iter().map(|s| s.tx.clone()).collect())?;
-    insert_input_stats(conn, &stats.iter().map(|s| s.input.clone()).collect())?;
-    insert_output_stats(conn, &stats.iter().map(|s| s.output.clone()).collect())?;
-    insert_script_stats(conn, &stats.iter().map(|s| s.script.clone()).collect())?;
-    insert_feerate_stats(conn, &stats.iter().map(|s| s.feerate.clone()).collect())?;
-    Ok(())
+    // One transaction for all six tables. The sync resumes from the heights
+    // in block_stats, so a block_stats row must never be stored without its
+    // rows in the other tables.
+    conn.transaction(|conn| {
+        insert_block_stats(conn, &stats.iter().map(|s| s.block.clone()).collect())?;
+        insert_tx_stats(conn, &stats.iter().map(|s| s.tx.clone()).collect())?;
+        insert_input_stats(conn, &stats.iter().map(|s| s.input.clone()).collect())?;
+        insert_output_stats(conn, &stats.iter().map(|s| s.output.clone()).collect())?;
+        insert_script_stats(conn, &stats.iter().map(|s| s.script.clone()).collect())?;
+        insert_feerate_stats(conn, &stats.iter().map(|s| s.feerate.clone()).collect())?;
+        Ok(())
+    })
 }
 
 fn insert_block_stats(
@@ -798,6 +803,25 @@ mod tests {
             .first(&mut conn)
             .unwrap();
         assert_eq!(feerate, stats.feerate);
+    }
+
+    #[test]
+    fn a_failed_insert_leaves_no_block_stats_row_behind() {
+        // The sync resumes from the heights in block_stats, so a block_stats
+        // row without its rows in the other tables would never be filled in.
+        let mut conn = open_db_and_run_migrations(":memory:").unwrap();
+        // feerate_stats is written last, so this makes the last insert fail.
+        sql_query("DROP TABLE feerate_stats")
+            .execute(&mut conn)
+            .unwrap();
+
+        let result = insert_stats(&mut conn, std::slice::from_ref(&fixture_stats()));
+
+        assert!(result.is_err());
+        assert_eq!(get_db_block_height(&mut conn).unwrap(), None);
+        assert!(block_heights_greater_equals_version(&mut conn, 0)
+            .unwrap()
+            .is_empty());
     }
 
     use std::fs;
