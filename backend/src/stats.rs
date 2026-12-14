@@ -103,31 +103,7 @@ impl Stats {
         let timestamp =
             DateTime::from_timestamp(block.time as i64, 0).expect("invalid block header timestamp");
         let date = timestamp.format("%Y-%m-%d").to_string();
-        let mut tx_infos: Vec<TxInfo> = Vec::with_capacity(block.txdata.len());
-        let mut txns: Vec<Transaction> = Vec::with_capacity(block.txdata.len());
-        let mut sigops: usize = 0;
-        for tx in block.txdata.iter() {
-            let tx: Transaction = bitcoin::consensus::deserialize(&tx.raw)?;
-            match TxInfo::new(&tx) {
-                Ok(txinfo) => {
-                    // TxInfo counts the sigops while it detects the input and
-                    // output types. This is cheaper than counting them on the
-                    // Transaction, which would re-run the type detection.
-                    sigops += txinfo.sigops();
-                    tx_infos.push(txinfo);
-                    txns.push(tx);
-                }
-                Err(e) => {
-                    error!(
-                        "Could not create TxInfo for {} in block {}: {}",
-                        tx.compute_txid(),
-                        block.height,
-                        e
-                    );
-                    return Err(StatsError::TxInfo(e));
-                }
-            }
-        }
+        let (tx_infos, txns, sigops) = decode_transactions(&block)?;
 
         // TODO: if we ever wanted to generate stats on a network other than
         // mainnet and do pool identification, we'd need to be able to change
@@ -143,6 +119,40 @@ impl Stats {
             feerate: FeerateStats::from_block(&block, date.clone(), &tx_infos),
         })
     }
+}
+
+/// Decodes the raw transactions of a block. Returns the `TxInfo` and the
+/// decoded transaction for each of them, in block order, and the number of
+/// sigops in all of them.
+fn decode_transactions(
+    block: &Block,
+) -> Result<(Vec<TxInfo>, Vec<Transaction>, usize), StatsError> {
+    let mut tx_infos: Vec<TxInfo> = Vec::with_capacity(block.txdata.len());
+    let mut txns: Vec<Transaction> = Vec::with_capacity(block.txdata.len());
+    let mut sigops: usize = 0;
+    for tx in block.txdata.iter() {
+        let tx: Transaction = bitcoin::consensus::deserialize(&tx.raw)?;
+        match TxInfo::new(&tx) {
+            Ok(txinfo) => {
+                // TxInfo counts the sigops while it detects the input and
+                // output types. This is cheaper than counting them on the
+                // Transaction, which would re-run the type detection.
+                sigops += txinfo.sigops();
+                tx_infos.push(txinfo);
+                txns.push(tx);
+            }
+            Err(e) => {
+                error!(
+                    "Could not create TxInfo for {} in block {}: {}",
+                    tx.compute_txid(),
+                    block.height,
+                    e
+                );
+                return Err(StatsError::TxInfo(e));
+            }
+        }
+    }
+    Ok((tx_infos, txns, sigops))
 }
 
 #[derive(Queryable, Selectable, Insertable, AsChangeset, Clone, Debug, PartialEq)]
