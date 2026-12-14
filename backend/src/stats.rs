@@ -32,7 +32,8 @@ const P2A_DUST_THRESHOLD: u64 = 240;
 // version 6: add inscription stats
 // version 7: add block hash
 // version 8: add sigops
-pub const STATS_VERSION: i32 = 8;
+// version 9: fix the too-high locktime and the anchor spend input counters
+pub const STATS_VERSION: i32 = 9;
 
 #[derive(Debug)]
 pub enum StatsError {
@@ -471,8 +472,11 @@ impl TxStats {
                     .take(&(txid, *vout))
                     .is_some()
                     && tx.version == 3
-                    // unwrap safety: we filter for non-coinbase inputs above, hence this transaction is non-coinbase
-                    && tx.fee.unwrap() != Amount::ZERO
+                    // We filter for non-coinbase inputs above, so Bitcoin Core
+                    // reports a fee for this transaction. If it ever doesn't,
+                    // we can't tell whether the child paid for the dust, so we
+                    // don't count it.
+                    && tx.fee.is_some_and(|fee| fee != Amount::ZERO)
                     && tx.vsize <= 1_000;
 
                 if (tx_spending_ephemeral_dust || ephemeral_dust_outpoints_in_this_block.is_empty())
@@ -518,7 +522,14 @@ impl TxStats {
                 s.tx_timelock_not_enforced += 1;
             }
 
-            if tx.lock_time.is_block_height() && tx.lock_time.to_consensus_u32() > height as u32 {
+            // A transaction is only final in a block if its height locktime is
+            // *below* the height of that block, so a locktime equal to the
+            // block height is already too high to be satisfied here. A locktime
+            // of zero is no locktime at all, which matters in the genesis block.
+            if tx.lock_time.is_block_height()
+                && tx.lock_time.to_consensus_u32() > 0
+                && tx.lock_time.to_consensus_u32() >= height as u32
+            {
                 s.tx_timelock_too_high += 1;
             }
         }
@@ -738,7 +749,7 @@ impl InputStats {
         };
 
         for (tx, (tx_info, btc_tx)) in block.txdata.iter().zip(tx_infos.iter().zip(txns.iter())) {
-            for input in tx_info.input_infos.iter() {
+            for (tx_input, input) in tx.input.iter().zip(tx_info.input_infos.iter()) {
                 if input.is_spending_legacy() {
                     s.inputs_spending_legacy += 1;
                 }
@@ -765,7 +776,17 @@ impl InputStats {
                     }
                 }
 
+                // The output being spent decides whether an input is an anchor
+                // spend; the input alone can't tell. An anchor spend is counted
+                // in inputs_p2a below and in no other type: it is usually empty
+                // and would look unknown here, and one carrying a witness
+                // (non-standard, but valid) would look like the type its
+                // witness resembles.
+                let spends_anchor = tx_input.prevout.as_ref().is_some_and(|prevout| {
+                    matches!(prevout.script_pub_key.type_, ScriptPubkeyType::Anchor)
+                });
                 match input.in_type {
+                    _ if spends_anchor => (),
                     InputType::P2pk | InputType::P2pkLaxDer => s.inputs_p2pk += 1,
                     InputType::P2pkh | InputType::P2pkhLaxDer => s.inputs_p2pkh += 1,
                     InputType::P2shP2wpkh => s.inputs_nested_p2wpkh += 1,
@@ -786,7 +807,10 @@ impl InputStats {
                     // coinbase input
                     continue;
                 };
-                // prevout.height=0 for same-block UTXOs, so use the txid check to detect age=0.
+                // Bitcoin Core reports the block's own height for an output
+                // created in this very block, which gives an age of zero below.
+                // The txid check is kept as a safety net in case a node ever
+                // reports a height of zero instead.
                 let is_same_block = txids_in_this_block.contains(txid);
                 if is_same_block {
                     s.inputs_spend_in_same_block += 1;
@@ -794,7 +818,6 @@ impl InputStats {
 
                 if matches!(prevout.script_pub_key.type_, ScriptPubkeyType::Anchor) {
                     s.inputs_p2a += 1;
-                    s.inputs_unknown -= 1;
 
                     if prevout.value < bitcoin::Amount::from_sat(P2A_DUST_THRESHOLD) {
                         s.inputs_p2a_dust += 1;
@@ -1697,7 +1720,9 @@ mod tests {
                 tx_timelock_height: 209,
                 tx_timelock_timestamp: 0,
                 tx_timelock_not_enforced: 22,
-                tx_timelock_too_high: 0,
+                // three transactions have a locktime of 739990, which can only
+                // be satisfied in a later block
+                tx_timelock_too_high: 3,
             },
             input: InputStats {
                 height: 739990,
@@ -2509,5 +2534,862 @@ mod tests {
     fn block_sigops_are_the_count_handed_in() {
         let block = synthetic_block(800_000, vec![simple_coinbase(1)]);
         assert_eq!(block_stats_with(&block, 4_711, &[]).sigops, 4_711);
+    }
+
+    // ---------------------------------------------------------------------
+    // TxStats: versions and transaction shape
+    // ---------------------------------------------------------------------
+
+    fn tx_stats(block: &Block) -> TxStats {
+        let (tx_infos, txns) = decode(block);
+        TxStats::from_block(block, "date".to_string(), &tx_infos, &txns)
+    }
+
+    /// A transaction spending one made up output, with `version`, `lock_time`
+    /// and `sequence` as given.
+    fn simple_spend(version: i32, lock_time: u32, sequence: Sequence, nth: u8) -> RestTx {
+        let tx = spending_tx(
+            version,
+            lock_time,
+            &[(OutPoint::new(fake_txid(nth), 0), sequence)],
+            &[(10_000, p2wpkh_script(nth))],
+        );
+        rest_tx(
+            &tx,
+            Some(Amount::from_sat(1_000)),
+            vec![Some(prevout(
+                1,
+                11_000,
+                ScriptPubkeyType::Witness_v0_KeyHash,
+            ))],
+        )
+    }
+
+    #[test]
+    fn transactions_are_counted_per_version() {
+        let block = synthetic_block(
+            100_000,
+            vec![
+                // the coinbase is a version 1 transaction
+                simple_coinbase(1),
+                simple_spend(1, 0, Sequence::MAX, 1),
+                simple_spend(2, 0, Sequence::MAX, 2),
+                simple_spend(3, 0, Sequence::MAX, 3),
+                simple_spend(4, 0, Sequence::MAX, 4),
+            ],
+        );
+        let stats = tx_stats(&block);
+        assert_eq!(stats.tx_version_1, 2);
+        assert_eq!(stats.tx_version_2, 1);
+        assert_eq!(stats.tx_version_3, 1);
+        assert_eq!(stats.tx_version_unknown, 1);
+    }
+
+    #[test]
+    fn transactions_are_counted_by_their_number_of_inputs_and_outputs() {
+        let one_in_two_out = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(2), 0), Sequence::MAX)],
+            &[(1_000, p2wpkh_script(1)), (1_000, p2wpkh_script(2))],
+        );
+        let one_in_three_out = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(3), 0), Sequence::MAX)],
+            &[
+                (1_000, p2wpkh_script(1)),
+                (1_000, p2wpkh_script(2)),
+                (1_000, p2wpkh_script(3)),
+            ],
+        );
+        let two_in_one_out = spending_tx(
+            2,
+            0,
+            &[
+                (OutPoint::new(fake_txid(4), 0), Sequence::MAX),
+                (OutPoint::new(fake_txid(5), 0), Sequence::MAX),
+            ],
+            &[(1_000, p2wpkh_script(1))],
+        );
+        let fee = Some(Amount::from_sat(1_000));
+        let block = synthetic_block(
+            100_000,
+            vec![
+                // the coinbase has one input and one output
+                simple_coinbase(1),
+                simple_spend(2, 0, Sequence::MAX, 1),
+                rest_tx(&one_in_two_out, fee, vec![None]),
+                rest_tx(&one_in_three_out, fee, vec![None]),
+                rest_tx(&two_in_one_out, fee, vec![None, None]),
+            ],
+        );
+        let stats = tx_stats(&block);
+        assert_eq!(stats.tx_1_input, 4);
+        assert_eq!(stats.tx_1_output, 3);
+        assert_eq!(stats.tx_1_input_1_output, 2);
+        assert_eq!(stats.tx_1_input_2_output, 1);
+    }
+
+    // ---------------------------------------------------------------------
+    // TxStats: timelocks
+    // ---------------------------------------------------------------------
+
+    const NON_FINAL: Sequence = Sequence::ENABLE_LOCKTIME_NO_RBF;
+
+    /// A block at height 100_000 with a single transaction that has the given
+    /// locktime and sequence.
+    fn block_with_locktime(lock_time: u32, sequence: Sequence) -> Block {
+        synthetic_block(
+            100_000,
+            vec![simple_coinbase(1), simple_spend(2, lock_time, sequence, 1)],
+        )
+    }
+
+    #[test]
+    fn a_locktime_below_the_timestamp_threshold_is_a_height_locktime() {
+        let stats = tx_stats(&block_with_locktime(99_999, NON_FINAL));
+        assert_eq!(stats.tx_timelock_height, 1);
+        assert_eq!(stats.tx_timelock_timestamp, 0);
+    }
+
+    #[test]
+    fn a_locktime_above_the_timestamp_threshold_is_a_timestamp_locktime() {
+        let stats = tx_stats(&block_with_locktime(1_434_694_400, NON_FINAL));
+        assert_eq!(stats.tx_timelock_timestamp, 1);
+        assert_eq!(stats.tx_timelock_height, 0);
+        // a timestamp is never compared against the block height
+        assert_eq!(stats.tx_timelock_too_high, 0);
+    }
+
+    #[test]
+    fn the_last_height_locktime_is_too_high_and_the_first_timestamp_is_not() {
+        // Locktimes below 500000000 are heights, the ones from there on are
+        // timestamps. Both transactions have all sequences final, so they
+        // could be in a block.
+        let stats = tx_stats(&block_with_locktime(499_999_999, Sequence::MAX));
+        assert_eq!(stats.tx_timelock_height, 1);
+        assert_eq!(stats.tx_timelock_timestamp, 0);
+        assert_eq!(stats.tx_timelock_too_high, 1);
+
+        let stats = tx_stats(&block_with_locktime(500_000_000, Sequence::MAX));
+        assert_eq!(stats.tx_timelock_height, 0);
+        assert_eq!(stats.tx_timelock_timestamp, 1);
+        assert_eq!(stats.tx_timelock_too_high, 0);
+    }
+
+    #[test]
+    fn a_locktime_of_zero_is_not_counted() {
+        // An ordinary transaction: no locktime and all sequences final, like
+        // the coinbase next to it. Whether it is too high only matters at
+        // height zero, where it equals the block height.
+        let stats = tx_stats(&block_with_locktime(0, Sequence::MAX));
+        assert_eq!(stats.tx_timelock_height, 0);
+        assert_eq!(stats.tx_timelock_timestamp, 0);
+        assert_eq!(stats.tx_timelock_not_enforced, 0);
+    }
+
+    #[test]
+    fn a_locktime_is_not_enforced_when_all_sequences_are_final() {
+        let stats = tx_stats(&block_with_locktime(99_999, Sequence::MAX));
+        assert_eq!(stats.tx_timelock_not_enforced, 1);
+        // it is still counted as a height locktime
+        assert_eq!(stats.tx_timelock_height, 1);
+    }
+
+    #[test]
+    fn a_locktime_is_enforced_when_a_sequence_is_not_final() {
+        // one non-final input is enough, even next to a final one
+        let tx = spending_tx(
+            2,
+            99_999,
+            &[
+                (OutPoint::new(fake_txid(1), 0), Sequence::MAX),
+                (OutPoint::new(fake_txid(2), 0), NON_FINAL),
+            ],
+            &[(10_000, p2wpkh_script(1))],
+        );
+        let block = synthetic_block(
+            100_000,
+            vec![
+                simple_coinbase(1),
+                rest_tx(&tx, Some(Amount::from_sat(1_000)), vec![None, None]),
+            ],
+        );
+        let stats = tx_stats(&block);
+        assert_eq!(stats.tx_timelock_not_enforced, 0);
+    }
+
+    #[test]
+    fn a_locktime_at_or_above_the_block_height_is_too_high() {
+        // A transaction is only final in a block if its height locktime is
+        // *below* the height of that block, so a locktime equal to the block
+        // height is already unsatisfiable here. Such transactions do end up in
+        // valid blocks: with all sequences final the locktime is not enforced.
+        for (lock_time, too_high) in [(99_999, 0), (100_000, 1), (100_001, 1)] {
+            let stats = tx_stats(&block_with_locktime(lock_time, Sequence::MAX));
+            assert_eq!(
+                stats.tx_timelock_too_high, too_high,
+                "locktime {} in a block at height 100000",
+                lock_time
+            );
+        }
+    }
+
+    #[test]
+    fn a_locktime_of_zero_in_the_genesis_block_is_not_too_high() {
+        // A locktime of zero means no locktime, even at height zero, where it
+        // is otherwise equal to the block height.
+        let block = synthetic_block(
+            0,
+            vec![simple_coinbase(1), simple_spend(2, 0, Sequence::MAX, 1)],
+        );
+        assert_eq!(tx_stats(&block).tx_timelock_too_high, 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // TxStats: ephemeral dust
+    // ---------------------------------------------------------------------
+
+    /// A block with a zero-fee version 3 parent that creates a dust output and
+    /// a version 3 child paying a fee that spends it. `other_output_sat` is
+    /// the value of the parent's other output; with 10_000 sat the parent has
+    /// exactly one dust output, which is what the rule asks for.
+    fn ephemeral_dust_block(other_output_sat: u64) -> Block {
+        ephemeral_dust_block_spending(other_output_sat, 1)
+    }
+
+    /// The same block, with the child spending the parent's output `vout`.
+    /// The dust is in output 1, the other output is output 0, so a test can
+    /// tell the two apart.
+    fn ephemeral_dust_block_spending(other_output_sat: u64, vout: u32) -> Block {
+        let parent = spending_tx(
+            3,
+            0,
+            &[(OutPoint::new(fake_txid(1), 0), Sequence::MAX)],
+            &[
+                (other_output_sat, p2wpkh_script(2)),
+                // 1 sat into a P2WPKH output, which is dust below 294 sat
+                (1, p2wpkh_script(1)),
+            ],
+        );
+        let child = spending_tx(
+            3,
+            0,
+            &[(OutPoint::new(parent.compute_txid(), vout), Sequence::MAX)],
+            &[(900, p2wpkh_script(3))],
+        );
+        synthetic_block(
+            100_000,
+            vec![
+                simple_coinbase(1),
+                rest_tx(&parent, Some(Amount::ZERO), vec![None]),
+                rest_tx(&child, Some(Amount::from_sat(100)), vec![None]),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_child_spending_ephemeral_dust_is_counted() {
+        assert_eq!(
+            tx_stats(&ephemeral_dust_block(10_000)).tx_spending_ephemeral_dust,
+            1
+        );
+    }
+
+    #[test]
+    fn unspent_ephemeral_dust_is_not_counted() {
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata.pop();
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_the_child_to_spend_the_dust_output() {
+        // the child spends the parent's other output and leaves the dust alone
+        assert_eq!(
+            tx_stats(&ephemeral_dust_block_spending(10_000, 0)).tx_spending_ephemeral_dust,
+            0
+        );
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_a_version_3_parent() {
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata[1].version = 2;
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_a_parent_without_a_fee() {
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata[1].fee = Some(Amount::from_sat(1));
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_a_parent_of_at_most_10000_vbyte() {
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata[1].vsize = 10_000;
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 1);
+        block.txdata[1].vsize = 10_001;
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_a_parent_with_a_single_dust_output() {
+        // a second dust output: the parent was likely handed to a miner
+        // out-of-band rather than submitted over the p2p network
+        let block = ephemeral_dust_block(1);
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_a_version_3_child() {
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata[2].version = 2;
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_a_child_paying_a_fee() {
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata[2].fee = Some(Amount::ZERO);
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_needs_a_child_of_at_most_1000_vbyte() {
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata[2].vsize = 1_000;
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 1);
+        block.txdata[2].vsize = 1_001;
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    #[test]
+    fn ephemeral_dust_is_not_counted_when_the_child_has_no_fee_set() {
+        // Bitcoin Core reports a fee for every non-coinbase transaction, but
+        // the stats must not panic if it ever doesn't.
+        let mut block = ephemeral_dust_block(10_000);
+        block.txdata[2].fee = None;
+        assert_eq!(tx_stats(&block).tx_spending_ephemeral_dust, 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // InputStats: how old the spent outputs are
+    // ---------------------------------------------------------------------
+
+    fn input_stats(block: &Block) -> InputStats {
+        let (tx_infos, txns) = decode(block);
+        InputStats::from_block(block, "date".to_string(), &tx_infos, &txns)
+    }
+
+    const TEST_HEIGHT: i64 = 100_000;
+
+    /// A block at `TEST_HEIGHT` with one transaction spending an output per
+    /// entry of `prevout_heights`.
+    fn block_spending_outputs_from(prevout_heights: &[i64]) -> Block {
+        let outpoints: Vec<_> = (0..prevout_heights.len())
+            .map(|i| (OutPoint::new(fake_txid(i as u8 + 1), 0), Sequence::MAX))
+            .collect();
+        let tx = spending_tx(2, 0, &outpoints, &[(1_000, p2wpkh_script(1))]);
+        let prevouts = prevout_heights
+            .iter()
+            .map(|height| {
+                Some(prevout(
+                    *height,
+                    10_000,
+                    ScriptPubkeyType::Witness_v0_KeyHash,
+                ))
+            })
+            .collect();
+        synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                simple_coinbase(1),
+                rest_tx(&tx, Some(Amount::from_sat(100)), prevouts),
+            ],
+        )
+    }
+
+    #[test]
+    fn inputs_spending_outputs_from_the_last_block_are_counted() {
+        let block = block_spending_outputs_from(&[TEST_HEIGHT - 1, TEST_HEIGHT - 2]);
+        assert_eq!(input_stats(&block).inputs_spending_prev_1_blocks, 1);
+    }
+
+    #[test]
+    fn inputs_spending_outputs_from_the_last_6_blocks_are_counted() {
+        let block = block_spending_outputs_from(&[TEST_HEIGHT - 6, TEST_HEIGHT - 7]);
+        assert_eq!(input_stats(&block).inputs_spending_prev_6_blocks, 1);
+    }
+
+    #[test]
+    fn inputs_spending_outputs_from_the_last_144_blocks_are_counted() {
+        let block = block_spending_outputs_from(&[TEST_HEIGHT - 144, TEST_HEIGHT - 145]);
+        assert_eq!(input_stats(&block).inputs_spending_prev_144_blocks, 1);
+    }
+
+    #[test]
+    fn inputs_spending_outputs_from_the_last_2016_blocks_are_counted() {
+        let block = block_spending_outputs_from(&[TEST_HEIGHT - 2016, TEST_HEIGHT - 2017]);
+        assert_eq!(input_stats(&block).inputs_spending_prev_2016_blocks, 1);
+    }
+
+    #[test]
+    fn the_age_windows_build_on_each_other() {
+        let block = block_spending_outputs_from(&[TEST_HEIGHT - 1]);
+        let stats = input_stats(&block);
+        assert_eq!(stats.inputs_spending_prev_1_blocks, 1);
+        assert_eq!(stats.inputs_spending_prev_6_blocks, 1);
+        assert_eq!(stats.inputs_spending_prev_144_blocks, 1);
+        assert_eq!(stats.inputs_spending_prev_2016_blocks, 1);
+    }
+
+    /// A block at `TEST_HEIGHT` in which a child spends an output its parent
+    /// creates in the same block. `child_prevout_height` is what the node
+    /// reports as the height of that output.
+    fn same_block_spend_block(child_prevout_height: i64) -> Block {
+        let parent = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(1), 0), Sequence::MAX)],
+            &[(10_000, p2wpkh_script(1))],
+        );
+        let child = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(parent.compute_txid(), 0), Sequence::MAX)],
+            &[(9_000, p2wpkh_script(2))],
+        );
+        let fee = Some(Amount::from_sat(1_000));
+        synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                simple_coinbase(1),
+                rest_tx(
+                    &parent,
+                    fee,
+                    vec![Some(prevout(
+                        TEST_HEIGHT - 5_000,
+                        11_000,
+                        ScriptPubkeyType::Witness_v0_KeyHash,
+                    ))],
+                ),
+                rest_tx(
+                    &child,
+                    fee,
+                    vec![Some(prevout(
+                        child_prevout_height,
+                        10_000,
+                        ScriptPubkeyType::Witness_v0_KeyHash,
+                    ))],
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn an_output_spent_in_the_block_it_was_created_in_is_counted() {
+        // Bitcoin Core reports the block's own height for an output that was
+        // created in this very block.
+        let stats = input_stats(&same_block_spend_block(TEST_HEIGHT));
+        assert_eq!(stats.inputs_spend_in_same_block, 1);
+        // The age of the same-block spend is 0, so it falls into every window.
+        // The parent spends a 5000 block old output and falls into none.
+        assert_eq!(stats.inputs_spending_prev_1_blocks, 1);
+        assert_eq!(stats.inputs_spending_prev_2016_blocks, 1);
+    }
+
+    #[test]
+    fn a_same_block_spend_is_found_by_txid_even_with_a_zero_prevout_height() {
+        // Bitcoin Core doesn't report a height of zero here, but the txid check
+        // is kept as a safety net in case a node ever does. The age then stays
+        // zero instead of becoming the block height.
+        let stats = input_stats(&same_block_spend_block(0));
+        assert_eq!(stats.inputs_spend_in_same_block, 1);
+        assert_eq!(stats.inputs_spending_prev_1_blocks, 1);
+    }
+
+    #[test]
+    fn the_coinbase_input_is_not_counted_as_spending_an_output() {
+        let block = synthetic_block(TEST_HEIGHT, vec![simple_coinbase(1)]);
+        let stats = input_stats(&block);
+        assert_eq!(stats.inputs_coinbase, 1);
+        assert_eq!(stats.inputs_spend_in_same_block, 0);
+        assert_eq!(stats.inputs_spending_prev_2016_blocks, 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // Pay-to-anchor inputs and outputs
+    // ---------------------------------------------------------------------
+
+    fn output_stats(block: &Block) -> OutputStats {
+        let (tx_infos, _) = decode(block);
+        OutputStats::from_block(block, "date".to_string(), &tx_infos)
+    }
+
+    /// The P2A output script `OP_PUSHNUM_1 OP_PUSHBYTES_2 4e73`.
+    fn p2a_script() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51, 0x02, 0x4e, 0x73])
+    }
+
+    /// A block with one transaction spending a P2A output per entry of `values`.
+    fn block_spending_anchors(values: &[u64]) -> Block {
+        let outpoints: Vec<_> = (0..values.len())
+            .map(|i| (OutPoint::new(fake_txid(i as u8 + 1), 0), Sequence::MAX))
+            .collect();
+        let tx = spending_tx(2, 0, &outpoints, &[(1_000, p2wpkh_script(1))]);
+        let prevouts = values
+            .iter()
+            .map(|value| Some(prevout(TEST_HEIGHT - 1, *value, ScriptPubkeyType::Anchor)))
+            .collect();
+        synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                simple_coinbase(1),
+                rest_tx(&tx, Some(Amount::from_sat(100)), prevouts),
+            ],
+        )
+    }
+
+    #[test]
+    fn spent_anchor_outputs_below_240_sat_are_dust() {
+        let stats = input_stats(&block_spending_anchors(&[239, 240, 241]));
+        assert_eq!(stats.inputs_p2a, 3);
+        assert_eq!(stats.inputs_p2a_dust, 1);
+    }
+
+    #[test]
+    fn anchor_inputs_are_not_counted_as_unknown() {
+        // The input itself is empty, so it can only be recognized as an anchor
+        // spend through the type Bitcoin Core reports for the output it spends.
+        let stats = input_stats(&block_spending_anchors(&[240]));
+        assert_eq!(stats.inputs_p2a, 1);
+        assert_eq!(stats.inputs_unknown, 0);
+    }
+
+    #[test]
+    fn anchor_outputs_below_240_sat_are_dust() {
+        let tx = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(1), 0), Sequence::MAX)],
+            &[
+                (239, p2a_script()),
+                (240, p2a_script()),
+                (241, p2a_script()),
+            ],
+        );
+        let block = synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                simple_coinbase(1),
+                rest_tx(&tx, Some(Amount::from_sat(100)), vec![None]),
+            ],
+        );
+        let stats = output_stats(&block);
+        assert_eq!(stats.outputs_p2a, 3);
+        assert_eq!(stats.outputs_p2a_dust, 1);
+        assert_eq!(stats.outputs_p2a_amount, 720);
+    }
+
+    #[test]
+    fn an_anchor_spend_with_a_witness_is_only_counted_as_an_anchor_spend() {
+        // Anchor outputs are spendable by anyone and only relayed with an empty
+        // witness, but a miner can mine a spend that carries one. Its 64 byte
+        // witness looks like a taproot key path spend, but the output it spends
+        // makes it an anchor spend, and it is counted as that and nothing else.
+        let mut tx = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(1), 0), Sequence::MAX)],
+            &[(1_000, p2wpkh_script(1))],
+        );
+        tx.input[0].witness = Witness::from_slice(&[[0u8; 64]]);
+        let block = synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                simple_coinbase(1),
+                rest_tx(
+                    &tx,
+                    Some(Amount::from_sat(100)),
+                    vec![Some(prevout(
+                        TEST_HEIGHT - 1,
+                        240,
+                        ScriptPubkeyType::Anchor,
+                    ))],
+                ),
+            ],
+        );
+        let stats = input_stats(&block);
+        assert_eq!(stats.inputs_p2a, 1);
+        assert_eq!(stats.inputs_p2tr_keypath, 0);
+        assert_eq!(stats.inputs_unknown, 0);
+        // every input, the coinbase one included, is in exactly one type
+        let counted_by_type = stats.inputs_p2pk
+            + stats.inputs_p2pkh
+            + stats.inputs_nested_p2wpkh
+            + stats.inputs_p2wpkh
+            + stats.inputs_p2ms
+            + stats.inputs_p2sh
+            + stats.inputs_nested_p2wsh
+            + stats.inputs_p2wsh
+            + stats.inputs_coinbase
+            + stats.inputs_witness_coinbase
+            + stats.inputs_p2tr_keypath
+            + stats.inputs_p2tr_scriptpath
+            + stats.inputs_p2a
+            + stats.inputs_unknown;
+        assert_eq!(counted_by_type, 2);
+    }
+
+    // ---------------------------------------------------------------------
+    // OutputStats: OP_RETURN data and coinbase outputs
+    // ---------------------------------------------------------------------
+
+    use super::calculate_opreturn_data_size;
+
+    #[test]
+    fn a_script_that_is_not_an_op_return_has_no_op_return_data() {
+        assert_eq!(calculate_opreturn_data_size(&p2wpkh_script(1)), 0);
+    }
+
+    #[test]
+    fn a_bare_op_return_has_no_data() {
+        assert_eq!(
+            calculate_opreturn_data_size(&ScriptBuf::from_bytes(vec![0x6a])),
+            0
+        );
+    }
+
+    #[test]
+    fn op_return_data_is_the_length_of_a_single_push() {
+        // OP_RETURN OP_PUSHBYTES_3 010203
+        let script = ScriptBuf::from_bytes(vec![0x6a, 0x03, 0x01, 0x02, 0x03]);
+        assert_eq!(calculate_opreturn_data_size(&script), 3);
+    }
+
+    #[test]
+    fn op_return_data_adds_up_several_pushes() {
+        // OP_RETURN OP_PUSHBYTES_3 010203 OP_PUSHBYTES_2 0405
+        let script = ScriptBuf::from_bytes(vec![0x6a, 0x03, 0x01, 0x02, 0x03, 0x02, 0x04, 0x05]);
+        assert_eq!(calculate_opreturn_data_size(&script), 5);
+    }
+
+    #[test]
+    fn op_return_data_does_not_count_opcodes() {
+        // OP_RETURN OP_PUSHNUM_1 OP_ADD
+        let script = ScriptBuf::from_bytes(vec![0x6a, 0x51, 0x93]);
+        assert_eq!(calculate_opreturn_data_size(&script), 0);
+    }
+
+    #[test]
+    fn op_return_data_stops_at_a_truncated_push() {
+        // OP_RETURN OP_PUSHBYTES_3 010203 OP_PUSHBYTES_4 0405, with the last
+        // push claiming four bytes while only two follow
+        let script = ScriptBuf::from_bytes(vec![0x6a, 0x03, 0x01, 0x02, 0x03, 0x04, 0x04, 0x05]);
+        assert_eq!(calculate_opreturn_data_size(&script), 3);
+    }
+
+    #[test]
+    fn op_return_data_does_not_count_the_pushdata_length_byte() {
+        // OP_RETURN OP_PUSHDATA1 0x50 <80 bytes>: the usual 80 byte payload
+        // needs OP_PUSHDATA1, which takes the length as an extra byte
+        let mut v = vec![0x6a, 0x4c, 0x50];
+        v.extend([0x42; 80]);
+        assert_eq!(calculate_opreturn_data_size(&ScriptBuf::from_bytes(v)), 80);
+    }
+
+    /// The OP_RETURN script a coinbase commits the witness root hash in:
+    /// `OP_RETURN OP_PUSHBYTES_36 aa21a9ed <32 byte commitment>`.
+    fn witness_commitment_script() -> ScriptBuf {
+        let mut v = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+        v.extend([0x11; 32]);
+        ScriptBuf::from_bytes(v)
+    }
+
+    #[test]
+    fn the_outputs_of_the_coinbase_are_counted_separately() {
+        let coinbase = coinbase_tx(
+            &[
+                (5_000_000_000, p2wpkh_script(1)),
+                (0, witness_commitment_script()),
+            ],
+            0,
+            Sequence::MAX,
+        );
+        let spend = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(1), 0), Sequence::MAX)],
+            &[(1_000, p2wpkh_script(2))],
+        );
+        let block = synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                rest_tx(&coinbase, None, vec![None]),
+                rest_tx(&spend, Some(Amount::from_sat(100)), vec![None]),
+            ],
+        );
+        let stats = output_stats(&block);
+        assert_eq!(stats.outputs_coinbase, 2);
+        assert_eq!(stats.outputs_coinbase_p2wpkh, 1);
+        assert_eq!(stats.outputs_coinbase_opreturn, 1);
+        // the transaction after the coinbase is not counted as coinbase
+        assert_eq!(stats.outputs_p2wpkh, 2);
+    }
+
+    #[test]
+    fn a_witness_commitment_is_counted_in_the_coinbase() {
+        let coinbase = coinbase_tx(&[(0, witness_commitment_script())], 0, Sequence::MAX);
+        let block = synthetic_block(TEST_HEIGHT, vec![rest_tx(&coinbase, None, vec![None])]);
+        let stats = output_stats(&block);
+        assert_eq!(stats.outputs_opreturn, 1);
+        assert_eq!(stats.outputs_opreturn_coinbase_witness_commitment, 1);
+        assert_eq!(stats.outputs_opreturn_bytes, 36);
+    }
+
+    #[test]
+    fn a_witness_commitment_outside_the_coinbase_is_not_counted_as_one() {
+        let spend = spending_tx(
+            2,
+            0,
+            &[(OutPoint::new(fake_txid(1), 0), Sequence::MAX)],
+            &[(0, witness_commitment_script())],
+        );
+        let block = synthetic_block(
+            TEST_HEIGHT,
+            vec![
+                simple_coinbase(1),
+                rest_tx(&spend, Some(Amount::from_sat(100)), vec![None]),
+            ],
+        );
+        let stats = output_stats(&block);
+        assert_eq!(stats.outputs_opreturn, 1);
+        assert_eq!(stats.outputs_opreturn_coinbase_witness_commitment, 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // FeerateStats
+    // ---------------------------------------------------------------------
+
+    fn feerate_stats(block: &Block) -> FeerateStats {
+        let (tx_infos, _) = decode(block);
+        FeerateStats::from_block(block, "date".to_string(), &tx_infos)
+    }
+
+    /// A block whose transactions pay the given fees. Every transaction is
+    /// 100 vbyte and 110 byte, so a fee of 100 sat is a fee rate of 1 sat/vB.
+    fn block_with_fees(fees: &[Option<u64>]) -> Block {
+        let mut txdata = vec![simple_coinbase(1)];
+        for (i, fee) in fees.iter().enumerate() {
+            let tx = spending_tx(
+                2,
+                0,
+                &[(OutPoint::new(fake_txid(i as u8 + 1), 0), Sequence::MAX)],
+                &[(1_000, p2wpkh_script(1))],
+            );
+            let mut tx = rest_tx(&tx, fee.map(Amount::from_sat), vec![None]);
+            tx.vsize = 100;
+            tx.size = 110;
+            txdata.push(tx);
+        }
+        synthetic_block(TEST_HEIGHT, txdata)
+    }
+
+    #[test]
+    fn transactions_are_counted_in_fee_rate_bands() {
+        // two transactions per band: one at the lower boundary of the band and
+        // one just below the next one
+        let stats = feerate_stats(&block_with_fees(&[
+            Some(99),
+            Some(100),
+            Some(199),
+            Some(200),
+            Some(499),
+            Some(500),
+            Some(999),
+            Some(1_000),
+            Some(2_499),
+            Some(2_500),
+            Some(4_999),
+            Some(5_000),
+            Some(9_999),
+            Some(10_000),
+            Some(24_999),
+            Some(25_000),
+            Some(49_999),
+            Some(50_000),
+            Some(99_999),
+            Some(100_000),
+        ]));
+        assert_eq!(stats.below_1_sat_vbyte, 1);
+        assert_eq!(stats.feerate_1_2_sat_vbyte, 2);
+        assert_eq!(stats.feerate_2_5_sat_vbyte, 2);
+        assert_eq!(stats.feerate_5_10_sat_vbyte, 2);
+        assert_eq!(stats.feerate_10_25_sat_vbyte, 2);
+        assert_eq!(stats.feerate_25_50_sat_vbyte, 2);
+        assert_eq!(stats.feerate_50_100_sat_vbyte, 2);
+        assert_eq!(stats.feerate_100_250_sat_vbyte, 2);
+        assert_eq!(stats.feerate_250_500_sat_vbyte, 2);
+        assert_eq!(stats.feerate_500_1000_sat_vbyte, 2);
+        assert_eq!(stats.feerate_1000_plus_sat_vbyte, 1);
+    }
+
+    #[test]
+    fn a_transaction_paying_a_fee_of_zero_is_counted() {
+        let stats = feerate_stats(&block_with_fees(&[Some(0)]));
+        assert_eq!(stats.zero_fee_tx, 1);
+        assert_eq!(stats.below_1_sat_vbyte, 1);
+    }
+
+    #[test]
+    fn the_coinbase_is_left_out_of_the_fee_rate_stats() {
+        let stats = feerate_stats(&block_with_fees(&[]));
+        // the coinbase has a size and no fee, so counting it would show here
+        assert_eq!(stats.size_sum, 0);
+        assert_eq!(stats.zero_fee_tx, 0);
+        assert_eq!(stats.fee_min, 0);
+        assert_eq!(stats.fee_max, 0);
+        assert_eq!(stats.fee_sum, 0);
+        assert_eq!(stats.fee_avg, 0.0);
+        assert_eq!(stats.fee_50th_percentile, 0);
+        assert_eq!(stats.size_avg, 0.0);
+        assert_eq!(stats.feerate_min, 0.0);
+        assert_eq!(stats.feerate_max, 0.0);
+        assert_eq!(stats.feerate_avg, 0.0);
+        // a NaN percentile is stored as 0, the database column is NOT NULL
+        assert_eq!(stats.feerate_50th_percentile, 0.0);
+    }
+
+    #[test]
+    fn the_fee_rate_stats_of_a_single_transaction() {
+        let stats = feerate_stats(&block_with_fees(&[Some(1_000)]));
+        assert_eq!(stats.fee_min, 1_000);
+        assert_eq!(stats.fee_max, 1_000);
+        assert_eq!(stats.fee_50th_percentile, 1_000);
+        assert_eq!(stats.fee_sum, 1_000);
+        assert_eq!(stats.fee_avg, 1_000.0);
+        assert_eq!(stats.size_min, 110);
+        assert_eq!(stats.size_max, 110);
+        assert_eq!(stats.size_sum, 110);
+        assert_eq!(stats.feerate_min, 10.0);
+        assert_eq!(stats.feerate_max, 10.0);
+        assert_eq!(stats.feerate_avg, 10.0);
+    }
+
+    #[test]
+    fn the_fee_rate_stats_of_two_transactions() {
+        let stats = feerate_stats(&block_with_fees(&[Some(100), Some(300)]));
+        assert_eq!(stats.fee_min, 100);
+        assert_eq!(stats.fee_max, 300);
+        assert_eq!(stats.fee_sum, 400);
+        assert_eq!(stats.fee_avg, 200.0);
+        assert_eq!(stats.size_sum, 220);
+        assert_eq!(stats.feerate_min, 1.0);
+        assert_eq!(stats.feerate_max, 3.0);
+        assert_eq!(stats.feerate_avg, 2.0);
     }
 }
